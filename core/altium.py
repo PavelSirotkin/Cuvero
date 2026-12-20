@@ -10,6 +10,8 @@ cannot be represented exactly is counted in the report.
 """
 
 from collections import Counter, defaultdict
+from dataclasses import dataclass
+from itertools import count
 from math import cos, hypot, radians, sin
 from pathlib import Path
 from struct import unpack_from
@@ -23,6 +25,7 @@ NONE16 = 0xFFFF
 TOP, BOTTOM, TOP_OVERLAY, BOTTOM_OVERLAY, MULTI_LAYER = 1, 32, 33, 34, 74
 KEEPOUT = 56
 SIDE_LAYERS = {TOP: 1, BOTTOM: 3, TOP_OVERLAY: 2, BOTTOM_OVERLAY: 4}
+MIRROR_LAYERS = {1: 3, 3: 1, 2: 4, 4: 2}
 OUTLINE_WIDTH = 0.1  # mm, width of the board contour drawn on layer O
 DEFAULT_TEXT_HEIGHT = 1.0
 # Capitals of a TrueType text take this part of its height (Arial 1.65 mm: 1.08 mm capitals
@@ -119,6 +122,81 @@ class _Frame:
     def pos(self, x: float, y: float) -> str:
         return f"{self.x(x)}/{self.y(y)}"
 
+    def pos_mm(self, x_mm: float, y_mm: float) -> str:
+        return f"{_n(x_mm - self.left)}/{_n(self.top - y_mm)}"
+
+
+@dataclass(frozen=True)
+class _Transform:
+    """Rigid transform with optional horizontal mirror, in mm with Y up."""
+
+    tx: float = 0.0
+    ty: float = 0.0
+    angle: float = 0.0  # degrees CCW
+    mirror: bool = False  # x -> -x applied before rotation
+
+    @classmethod
+    def from_embedded(
+        cls,
+        ox: float,
+        oy: float,
+        place_x: float,
+        place_y: float,
+        dx: float,
+        dy: float,
+        angle: float,
+        mirror: bool,
+    ) -> "_Transform":
+        sx = (ox - dx) if mirror else (dx - ox)
+        sy = dy - oy
+        a = radians(angle)
+        c, s = cos(a), sin(a)
+        tx = place_x + sx * c - sy * s
+        ty = place_y + sx * s + sy * c
+        return cls(tx=tx, ty=ty, angle=angle % 360, mirror=mirror)
+
+    def compose(self, inner: "_Transform") -> "_Transform":
+        tx, ty = self.point(inner.tx, inner.ty)
+        mirror = self.mirror ^ inner.mirror
+        angle = ((self.angle - inner.angle) if self.mirror else (self.angle + inner.angle)) % 360
+        return _Transform(tx=tx, ty=ty, angle=angle, mirror=mirror)
+
+    def point(self, x: float, y: float) -> tuple[float, float]:
+        lx = -x if self.mirror else x
+        ly = y
+        if self.angle:
+            a = radians(self.angle)
+            c, s = cos(a), sin(a)
+            lx, ly = lx * c - ly * s, lx * s + ly * c
+        return self.tx + lx, self.ty + ly
+
+    def angle_of(self, deg: float) -> float:
+        return ((180.0 - deg if self.mirror else deg) + self.angle) % 360
+
+    def arc(self, sa: float, ea: float) -> tuple[float, float]:
+        if (ea - sa) % 360 <= 1e-6:
+            return 0.0, 0.0
+        if self.mirror:
+            return (180.0 - ea + self.angle) % 360, (180.0 - sa + self.angle) % 360
+        return (sa + self.angle) % 360, (ea + self.angle) % 360
+
+    def text(self, deg: float, mirrored: bool) -> tuple[float, bool]:
+        new_mir = (not mirrored) if self.mirror else mirrored
+        new_deg = ((-deg if self.mirror else deg) + self.angle) % 360
+        return new_deg, new_mir
+
+
+@dataclass
+class _ParsedBoard:
+    board: dict[str, str]
+    contour: list[tuple[str, tuple[float, ...]]]
+    components: list[dict[str, str]]
+    nets: list[str]
+    polygons: list[dict[str, str]]
+    raw: dict[str, list[tuple[int, list[bytes]]]]
+    embedded: list[dict[str, str]]
+    used_mid: set[int]
+
 
 def _n(mm: float) -> int:
     return round(mm * 10000)
@@ -200,14 +278,13 @@ def _chains(segments: list[tuple[tuple, tuple]]) -> list[list[tuple]]:
     return result
 
 
-def convert(data: bytes, name: str = "Altium") -> Conversion:
+def _parse_board(data: bytes) -> _ParsedBoard:
     try:
         cfb = CompoundFile(data)
     except CfbError as error:
         raise AltiumError(f"Не файл Altium Designer: {error}") from error
     if not cfb.has("Board6/Data"):
         raise AltiumError("Нет данных платы (Board6): это не двоичный .PcbDoc")
-    report: Counter = Counter()
 
     def stream(path: str) -> bytes:
         return cfb.stream(path) if cfb.has(path) else b""
@@ -216,53 +293,178 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
     components = _props(stream("Components6/Data"))
     nets = [values.get("NAME", "") for values in _props(stream("Nets6/Data"))]
     polygons = _props(stream("Polygons6/Data"))
+    embedded = _props(stream("EmbeddedBoards6/Data"))
 
-    def net_name(index: int) -> str | None:
-        return nets[index] if index < len(nets) else None
-
-    # Mid layers in use become I1 and I2.
     used_mid: set[int] = set()
-    raw: dict[str, list] = {}
+    raw: dict[str, list[tuple[int, list[bytes]]]] = {}
     for key in ("Tracks6", "Arcs6", "Pads6", "Vias6", "Texts6", "Fills6", "Regions6"):
         raw[key] = _records(stream(f"{key}/Data"))
         for kind, parts in raw[key]:
             body = parts[4] if kind == 2 and len(parts) > 4 else parts[0]
             if body and 2 <= body[0] <= 31:
                 used_mid.add(body[0])
-    mid = sorted(used_mid)
-    layers = dict(SIDE_LAYERS)
-    for altium_layer, ours in zip(mid, (5, 6), strict=False):
-        layers[altium_layer] = ours
-    if len(mid) > 2:
-        report[f"внутренние слои сверх двух ({len(mid) - 2}) пропущены"] += 1
 
-    # Board frame: the contour, else everything.
-    contour = _outline(board)
+    return _ParsedBoard(
+        board=board,
+        contour=_outline(board),
+        components=components,
+        nets=nets,
+        polygons=polygons,
+        raw=raw,
+        embedded=embedded,
+        used_mid=used_mid,
+    )
+
+
+def _board_bounds(
+    parsed: _ParsedBoard,
+    xf: _Transform | None = None,
+) -> tuple[float, float, float, float] | None:
+    """(min_x, min_y, max_x, max_y) in mm from contour, falling back to Pads6 + Tracks6."""
+    transform = xf or _Transform()
     xs: list[float] = []
     ys: list[float] = []
-    for kind, geo in contour:
+    for kind, geo in parsed.contour:
         if kind == "line":
-            xs += [geo[0], geo[2]]
-            ys += [geo[1], geo[3]]
+            x1, y1 = transform.point(geo[0], geo[1])
+            x2, y2 = transform.point(geo[2], geo[3])
+            xs += [x1, x2]
+            ys += [y1, y2]
         else:
-            cx, cy, r = geo[:3]
+            cx, cy = transform.point(geo[0], geo[1])
+            r = geo[2]
             xs += [cx - r, cx + r]
             ys += [cy - r, cy + r]
     if not xs:
-        for kind, parts in raw["Pads6"] + raw["Tracks6"]:
-            body = parts[4] if kind == 2 else parts[0]
+        for rec_kind, parts in parsed.raw["Pads6"] + parsed.raw["Tracks6"]:
+            body = parts[4] if rec_kind == 2 else parts[0]
             x, y = unpack_from("<2i", body, 13)
-            xs.append(x * UNIT_MM)
-            ys.append(y * UNIT_MM)
+            px, py = transform.point(x * UNIT_MM, y * UNIT_MM)
+            xs.append(px)
+            ys.append(py)
     if not xs:
-        raise AltiumError("На плате нет объектов")
-    margin = 2.0
-    left, right = min(xs) - margin, max(xs) + margin
-    bottom, top = min(ys) - margin, max(ys) + margin
-    frame = _Frame(left, top)
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
 
-    def mm_pos(x: float, y: float) -> str:
-        return f"{_n(x - left)}/{_n(top - y)}"
+
+def _collect_placements(
+    parsed: _ParsedBoard,
+    base_dir: Path | None,
+    transform: _Transform,
+    seen: frozenset[Path],
+    cache: dict[Path, _ParsedBoard],
+    report: Counter[str],
+    counter: count[int],
+    inst_id: int | None,
+) -> list[tuple[_ParsedBoard, _Transform, int | None]]:
+    placements: list[tuple[_ParsedBoard, _Transform, int | None]] = [(parsed, transform, inst_id)]
+    for rec in parsed.embedded:
+        if rec.get("ISVIEWPORT", "FALSE").upper() == "TRUE":
+            report["встроенные виды (viewport) пропущены"] += 1
+            continue
+        raw_doc = _unicode(rec, "DOCUMENTPATH").strip()
+        if not raw_doc:
+            report["встроенная плата без пути пропущена"] += 1
+            continue
+        doc_path = Path(raw_doc.replace("\\", "/"))
+        if doc_path.is_absolute():
+            resolved = doc_path.resolve()
+        elif base_dir is not None:
+            resolved = (base_dir / doc_path).resolve()
+        else:
+            report[f"не найдена встроенная плата ({doc_path.name})"] += 1
+            continue
+        if not resolved.is_file():
+            report[f"не найдена встроенная плата ({doc_path.name})"] += 1
+            continue
+        if resolved in seen:
+            report["циклические ссылки на встроенные платы пропущены"] += 1
+            continue
+        child = cache.get(resolved)
+        if child is None:
+            try:
+                child = _parse_board(resolved.read_bytes())
+            except (OSError, CfbError, AltiumError):
+                report[f"не удалось прочитать встроенную плату ({doc_path.name})"] += 1
+                continue
+            cache[resolved] = child
+
+        try:
+            origin_mode = int(rec.get("ORIGINMODE", "0").strip() or "0")
+        except ValueError:
+            origin_mode = 0
+        if origin_mode == 1:
+            bounds = _board_bounds(child)
+            ox, oy = (bounds[0], bounds[1]) if bounds is not None else (0.0, 0.0)
+        elif origin_mode == 2:
+            bounds = _board_bounds(child)
+            ox, oy = (
+                ((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+                if bounds is not None
+                else (0.0, 0.0)
+            )
+        else:
+            ox = _mil(child.board.get("ORIGINX", "0"))
+            oy = _mil(child.board.get("ORIGINY", "0"))
+
+        place_x = _mil(rec.get("X", "0"))
+        place_y = _mil(rec.get("Y", "0"))
+        rot = float(rec.get("ROTATION", "0").strip() or "0")
+        mirror = rec.get("MIRROR", "FALSE").upper() == "TRUE"
+        rows = max(1, int(rec.get("ROWCOUNT", "1").strip() or "1"))
+        cols = max(1, int(rec.get("COLCOUNT", "1").strip() or "1"))
+        row_sp = _mil(rec.get("ROWSPACING", "0"))
+        col_sp = _mil(rec.get("COLSPACING", "0"))
+
+        child_seen = seen | {resolved}
+        for r in range(rows):
+            for c in range(cols):
+                cell = _Transform.from_embedded(
+                    ox, oy, place_x, place_y, c * col_sp, r * row_sp, rot, mirror
+                )
+                composed = transform.compose(cell)
+                placements.extend(
+                    _collect_placements(
+                        child,
+                        resolved.parent,
+                        composed,
+                        child_seen,
+                        cache,
+                        report,
+                        counter,
+                        next(counter),
+                    )
+                )
+    return placements
+
+
+def _emit_board(
+    parsed: _ParsedBoard,
+    xf: _Transform,
+    inst_id: int | None,
+    layers: dict[int, int],
+    has_two_mid: bool,
+    frame: _Frame,
+    report: Counter[str],
+    lines: list[str],
+    line_nets: list[str | None],
+) -> None:
+    components = parsed.components
+    raw = parsed.raw
+    mirror_map = dict(MIRROR_LAYERS)
+    if has_two_mid:
+        mirror_map.update({5: 6, 6: 5})
+
+    def map_layer(ours: int) -> int:
+        return mirror_map.get(ours, ours) if xf.mirror else ours
+
+    def net_name(index: int) -> str | None:
+        if index >= len(parsed.nets):
+            return None
+        name = parsed.nets[index]
+        if inst_id is not None and name:
+            return f"#{inst_id}:{name}"
+        return name
 
     loose: list[tuple[str, str | None]] = []
     by_component: dict[int, list[tuple[str, str | None]]] = defaultdict(list)
@@ -278,25 +480,31 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         ours = layers.get(altium)
         if ours is None:
             report[f"{what} на слоях без соответствия (механические, запретные и т. п.)"] += 1
-        return ours
+            return None
+        return map_layer(ours)
 
     # Contour on layer O.
-    for kind, geo in contour:
+    for kind, geo in parsed.contour:
         if kind == "line":
-            x1, y1, x2, y2 = geo
+            x1, y1 = xf.point(geo[0], geo[1])
+            x2, y2 = xf.point(geo[2], geo[3])
             loose.append(
                 (
-                    f"TRACK,LAYER=7,WIDTH={_n(OUTLINE_WIDTH)},P0={mm_pos(x1, y1)},"
-                    f"P1={mm_pos(x2, y2)};",
+                    f"TRACK,LAYER=7,WIDTH={_n(OUTLINE_WIDTH)},P0={frame.pos_mm(x1, y1)},"
+                    f"P1={frame.pos_mm(x2, y2)};",
                     None,
                 )
             )
         else:
-            cx, cy, r, sa, ea = geo
-            loose.append((_circle_line(7, mm_pos(cx, cy), r, OUTLINE_WIDTH, sa, ea), None))
+            cx, cy = xf.point(geo[0], geo[1])
+            sa, ea = xf.arc(geo[3], geo[4])
+            line = _circle_line(7, frame.pos_mm(cx, cy), geo[2], OUTLINE_WIDTH, sa, ea)
+            loose.append((line, None))
 
     # Tracks, joined into polylines where they meet.
-    groups: dict[tuple, list] = defaultdict(list)
+    groups: dict[tuple[int, int, int, int], list[tuple[tuple[int, int], tuple[int, int]]]] = (
+        defaultdict(list)
+    )
     for _, parts in raw["Tracks6"]:
         s = parts[0]
         net, _polygon, component = unpack_from("<3H", s, 3)
@@ -310,7 +518,10 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         groups[(layer, width, component, net)].append(((x1, y1), (x2, y2)))
     for (layer, width, component, _net), segments in groups.items():
         for chain in _chains(segments):
-            points = ",".join(f"P{k}={frame.pos(*p)}" for k, p in enumerate(chain))
+            points = ",".join(
+                f"P{k}={frame.pos_mm(*xf.point(px * UNIT_MM, py * UNIT_MM))}"
+                for k, (px, py) in enumerate(chain)
+            )
             put(f"TRACK,LAYER={layer},WIDTH={_n(width * UNIT_MM)},{points};", component)
 
     # Arcs.
@@ -326,8 +537,10 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         layer = layer_of(s[0], "дуги")
         if layer is None:
             continue
+        tcx, tcy = xf.point(cx * UNIT_MM, cy * UNIT_MM)
+        nsa, nea = xf.arc(sa, ea)
         put(
-            _circle_line(layer, frame.pos(cx, cy), r * UNIT_MM, width * UNIT_MM, sa, ea),
+            _circle_line(layer, frame.pos_mm(tcx, tcy), r * UNIT_MM, width * UNIT_MM, nsa, nea),
             component,
         )
 
@@ -343,6 +556,9 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         shape, direction, plated = s[49], unpack_from("<d", s, 52)[0], s[60]
         w, h = tx * UNIT_MM, ty * UNIT_MM
         pad_net = net_name(net) if net != NONE16 else None
+        px, py = xf.point(x * UNIT_MM, y * UNIT_MM)
+        pos = frame.pos_mm(px, py)
+        new_dir = xf.angle_of(direction)
         if hole > 0:
             if not (tx and ty) and s[102] == 2 and unpack_from("<i", s, 90)[0] > 0:
                 report["окна маски вокруг отверстий без меди не переносятся"] += 1
@@ -362,21 +578,23 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
                     report["односторонние площадки (медь только на одной стороне)"] += 1
             else:
                 side = 0
-            put_lines = _tht_pad(
-                frame.pos(x, y), w, h, hole, shape, direction, plated, report, side
-            )
+            if xf.mirror and side in (1, 3):
+                side = mirror_map[side]
+            put_lines = _tht_pad(pos, w, h, hole, shape, new_dir, plated, report, side)
             for k, line in enumerate(put_lines):
                 put(line, component, pad_net if k == 0 else None)
             continue
-        layer = layers.get(s[0]) if s[0] in (TOP, BOTTOM) else None
-        if layer is None:
+        raw_layer = layers.get(s[0]) if s[0] in (TOP, BOTTOM) else None
+        if raw_layer is None:
             report["SMD-площадки не на медных слоях пропущены"] += 1
             continue
+        layer = map_layer(raw_layer)
         if shape != 2:
             report["круглые и скруглённые SMD-площадки стали прямоугольными"] += 1
+        rot = _angle_cw(new_dir)
         line = (
-            f"SMDPAD,LAYER={layer},POS={frame.pos(x, y)},SIZE_X={_n(w)},SIZE_Y={_n(h)}"
-            + (f",ROTATION={_angle_cw(direction)}" if _angle_cw(direction) else "")
+            f"SMDPAD,LAYER={layer},POS={pos},SIZE_X={_n(w)},SIZE_Y={_n(h)}"
+            + (f",ROTATION={rot}" if rot else "")
             + ";"
         )
         put(line, component, pad_net)
@@ -393,9 +611,10 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
             report["переходы без медного пояска стали отверстиями без металлизации"] += 1
         tented = s[1] & 0x60 == 0x60
         mask = ",SOLDERMASK=false" if tented else ""
+        px, py = xf.point(x * UNIT_MM, y * UNIT_MM)
         loose.append(
             (
-                f"PAD,LAYER=1,POS={frame.pos(x, y)},FORM=1,SIZE={_n(diameter * UNIT_MM)},"
+                f"PAD,LAYER=1,POS={frame.pos_mm(px, py)},FORM=1,SIZE={_n(diameter * UNIT_MM)},"
                 f"DRILL={_n(hole * UNIT_MM)},VIA=true{mask};",
                 net_name(net) if net != NONE16 else None,
             )
@@ -414,10 +633,10 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         hw, hh = abs(x2 - x1) / 2, abs(y2 - y1) / 2
         c, sn = cos(radians(rotation)), sin(radians(rotation))
         corners = [
-            (cx + dx * c - dy * sn, cy + dx * sn + dy * c)
+            xf.point((cx + dx * c - dy * sn) * UNIT_MM, (cy + dx * sn + dy * c) * UNIT_MM)
             for dx, dy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))
         ]
-        points = ",".join(f"P{k}={frame.pos(*p)}" for k, p in enumerate(corners))
+        points = ",".join(f"P{k}={frame.pos_mm(*p)}" for k, p in enumerate(corners))
         put(f"ZONE,LAYER={layer},WIDTH=0,{points};", component)
 
     # Regions: copper areas and poured polygons (holes joined by cuts), board cut-outs.
@@ -426,16 +645,16 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         component = unpack_from("<H", s, 7)[0]
         holes = unpack_from("<H", s, 14)[0]
         length = unpack_from("<I", s, 18)[0]
-        values = {}
+        values: dict[str, str] = {}
         for part in s[22 : 22 + length].rstrip(b"\0").decode("cp1251", "replace").split("|"):
             if "=" in part:
                 key, value = part.split("=", 1)
                 values[key.upper()] = value
         pos = 22 + length
-        count = unpack_from("<I", s, pos)[0]
+        count_pts = unpack_from("<I", s, pos)[0]
         pos += 4
-        outer = [unpack_from("<2d", s, pos + 16 * i) for i in range(count)]
-        pos += 16 * count
+        outer = [unpack_from("<2d", s, pos + 16 * i) for i in range(count_pts)]
+        pos += 16 * count_pts
         cutouts = []
         for _ in range(holes):
             n = unpack_from("<I", s, pos)[0]
@@ -444,7 +663,10 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
             pos += 16 * n
         if values.get("ISBOARDCUTOUT", "").upper() == "TRUE":
             ring = [*outer, outer[0]]
-            points = ",".join(f"P{k}={frame.pos(*p)}" for k, p in enumerate(ring))
+            points = ",".join(
+                f"P{k}={frame.pos_mm(*xf.point(px * UNIT_MM, py * UNIT_MM))}"
+                for k, (px, py) in enumerate(ring)
+            )
             loose.append((f"TRACK,LAYER=7,WIDTH={_n(OUTLINE_WIDTH)},{points};", None))
             continue
         if values.get("KIND", "0") != "0" or s[0] == KEEPOUT or s[2] == 2:
@@ -454,10 +676,15 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         if layer is None or len(outer) < 3:
             continue
         ring = _keyhole(outer, cutouts)
-        points = ",".join(f"P{k}={frame.pos(*p)}" for k, p in enumerate(ring))
+        points = ",".join(
+            f"P{k}={frame.pos_mm(*xf.point(px * UNIT_MM, py * UNIT_MM))}"
+            for k, (px, py) in enumerate(ring)
+        )
         put(f"ZONE,LAYER={layer},WIDTH=0,{points};", component)
-    if polygons:
-        report["полигоны перенесены залитыми, как в Altium (без перезаливки)"] += len(polygons)
+    if parsed.polygons:
+        report["полигоны перенесены залитыми, как в Altium (без перезаливки)"] += len(
+            parsed.polygons
+        )
 
     # Texts.
     for _, parts in raw["Texts6"]:
@@ -469,29 +696,33 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         is_comment, is_designator = len(s) > 41 and s[40], len(s) > 41 and s[41]
         truetype = len(s) > 43 and s[43] == 1
         text = _text(parts[1]).replace("|", "/")
-        layer = layers.get(s[0])
+        raw_layer = layers.get(s[0])
         in_component = component != NONE16 and component < len(components)
+        px, py = xf.point(x * UNIT_MM, y * UNIT_MM)
+        tpos = frame.pos_mm(px, py)
+        new_rot, new_mir = xf.text(rotation, bool(mirrored))
         if in_component and (is_designator or is_comment):
-            if layer is None:
+            if raw_layer is None:
                 continue
+            layer = map_layer(raw_layer)
             key = "ID_TEXT" if is_designator else "VALUE_TEXT"
             if key == "ID_TEXT":
                 text = _unicode(components[component], "SOURCEDESIGNATOR") or text
             labels[component][key] = _text_line(
                 key,
                 layer,
-                frame.pos(x, y),
+                tpos,
                 height * UNIT_MM,
                 stroke * UNIT_MM,
-                rotation,
-                bool(mirrored),
+                new_rot,
+                new_mir,
                 text,
                 truetype,
             )
             if key == "VALUE_TEXT":
                 labels[component]["comment"] = text
             continue
-        if layer is None:
+        if raw_layer is None:
             report["тексты на слоях без соответствия"] += 1
             continue
         if text.startswith(".") and in_component:
@@ -499,15 +730,16 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
             continue
         if truetype:
             report["тексты шрифтом TrueType переданы штриховым шрифтом"] += 1
+        layer = map_layer(raw_layer)
         put(
             _text_line(
                 "TEXT",
                 layer,
-                frame.pos(x, y),
+                tpos,
                 height * UNIT_MM,
                 stroke * UNIT_MM,
-                rotation,
-                bool(mirrored),
+                new_rot,
+                new_mir,
                 text,
                 truetype,
             ),
@@ -515,8 +747,6 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         )
 
     # Text-IO: loose objects, then components with their labels.
-    lines: list[str] = []
-    line_nets: list[str | None] = []
     for line, net in loose:
         lines.append(line)
         line_nets.append(net)
@@ -524,7 +754,8 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         members = by_component.get(index, [])
         if not members:
             continue
-        side = 4 if values.get("LAYER", "TOP").upper() == "BOTTOM" else 2
+        is_bottom = values.get("LAYER", "TOP").upper() == "BOTTOM"
+        side = 4 if (is_bottom ^ xf.mirror) else 2
         own = labels.get(index, {})
         comment = own.get("comment", "")
         package = _unicode(values, "PATTERN")
@@ -538,10 +769,11 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         for line, net in members:
             lines.append("   " + line)
             line_nets.append(net)
-        cx, cy = _mil(values.get("X", "0")), _mil(values.get("Y", "0"))
+        cx, cy = xf.point(_mil(values.get("X", "0")), _mil(values.get("Y", "0")))
         designator = _unicode(values, "SOURCEDESIGNATOR")
-        id_line = own.get("ID_TEXT") or _hidden_label("ID_TEXT", side, mm_pos(cx, cy), designator)
-        value_line = own.get("VALUE_TEXT") or _hidden_label("VALUE_TEXT", side, mm_pos(cx, cy), "")
+        comp_pos = frame.pos_mm(cx, cy)
+        id_line = own.get("ID_TEXT") or _hidden_label("ID_TEXT", side, comp_pos, designator)
+        value_line = own.get("VALUE_TEXT") or _hidden_label("VALUE_TEXT", side, comp_pos, "")
         if values.get("NAMEON", "TRUE").upper() != "TRUE":
             id_line = id_line.replace("ID_TEXT,", "ID_TEXT,VISIBLE=false,", 1)
         if values.get("COMMENTON", "FALSE").upper() != "TRUE":
@@ -551,6 +783,62 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
             line_nets.append(None)
         lines.append("END_COMPONENT;")
         line_nets.append(None)
+
+
+def _convert(
+    data: bytes,
+    name: str,
+    base_dir: Path | None,
+    source: Path | None,
+) -> Conversion:
+    root = _parse_board(data)
+    report: Counter[str] = Counter()
+    seen = frozenset({source.resolve()}) if source is not None else frozenset()
+    cache: dict[Path, _ParsedBoard] = {}
+    if source is not None:
+        cache[source.resolve()] = root
+    placements = _collect_placements(
+        root, base_dir, _Transform(), seen, cache, report, count(1), None
+    )
+
+    # Mid layers in use across all boards become I1 and I2.
+    used_mid: set[int] = set()
+    for parsed, _, _ in placements:
+        used_mid |= parsed.used_mid
+    mid = sorted(used_mid)
+    layers = dict(SIDE_LAYERS)
+    for altium_layer, ours in zip(mid, (5, 6), strict=False):
+        layers[altium_layer] = ours
+    if len(mid) > 2:
+        report[f"внутренние слои сверх двух ({len(mid) - 2}) пропущены"] += 1
+    has_two_mid = len(mid) >= 2
+
+    # Combined board frame: contours across all placements, else pads/tracks.
+    contour_boxes = []
+    for parsed, xf, _ in placements:
+        if parsed.contour:
+            box = _board_bounds(parsed, xf)
+            if box is not None:
+                contour_boxes.append(box)
+    boxes = contour_boxes or [
+        box
+        for parsed, xf, _ in placements
+        if (box := _board_bounds(parsed, xf)) is not None
+    ]
+    if not boxes:
+        raise AltiumError("На плате нет объектов")
+    margin = 2.0
+    left = min(b[0] for b in boxes) - margin
+    bottom = min(b[1] for b in boxes) - margin
+    right = max(b[2] for b in boxes) + margin
+    top = max(b[3] for b in boxes) + margin
+    frame = _Frame(left, top)
+
+    lines: list[str] = []
+    line_nets: list[str | None] = []
+    for parsed, xf, inst_id in placements:
+        _emit_board(parsed, xf, inst_id, layers, has_two_mid, frame, report, lines, line_nets)
+
     # Only object lines produce objects; keep nets for them alone.
     object_nets = [
         net
@@ -566,6 +854,15 @@ def convert(data: bytes, name: str = "Altium") -> Conversion:
         nets=object_nets,
         report=+report,
     )
+
+
+def convert(
+    data: bytes,
+    name: str = "Altium",
+    *,
+    base_dir: Path | None = None,
+) -> Conversion:
+    return _convert(data, name, base_dir=base_dir, source=None)
 
 
 def _circle_line(layer: int, centre: str, radius: float, width: float, sa: float, ea: float) -> str:
@@ -686,4 +983,4 @@ def _hidden_label(kind: str, layer: int, pos: str, text: str) -> str:
 
 
 def convert_file(path: Path) -> Conversion:
-    return convert(path.read_bytes(), path.stem)
+    return _convert(path.read_bytes(), path.stem, base_dir=path.parent, source=path)
