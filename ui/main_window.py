@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 import core
-from version import VERSION
+from version import LABEL
 
 from .board_actions import BoardActions
 from .board_view import BoardView, track_nodes
@@ -1613,7 +1613,7 @@ class MainWindow(QMainWindow, BoardActions, OutputActions, ExtrasActions):
         QMessageBox.about(
             self,
             f"О программе «{APP_NAME}»",
-            f"<b>{APP_NAME}</b><br>Версия {VERSION}<br><br>"
+            f"<b>{APP_NAME}</b><br>Версия {LABEL}<br><br>"
             "Редактор печатных плат в формате .lay6 и конвертер плат<br>"
             "Altium Designer, KiCad, Eagle и DipTrace.<br>"
             "Работает в Windows, Linux и macOS (Python, Qt).<br><br>"

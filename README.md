@@ -80,6 +80,12 @@ Sprint-Layout 6.0) и конвертер плат из Altium Designer, KiCad, E
 [Releases](https://github.com/PavelSirotkin/Cuvero/releases) — устанавливать
 ничего не нужно, Python тоже не нужен.
 
+Собранный `Cuvero.exe` один раз при запуске проверяет в фоне свежий релиз на
+GitHub Releases (`latest.json`, без API и токенов; при отсутствии сети молча
+пропускается). Если доступна новая версия, программа предлагает «Обновить» или
+«Позже», скачивает файл с полосой прогресса, сверяет `SHA256` и безопасно
+подменяет `Cuvero.exe` после выхода (резервная копия `Cuvero.old.exe`).
+
 ## Установка и запуск
 
 Нужен Python 3.10 или новее.
@@ -100,9 +106,13 @@ Python, с помощью Nuitka:
 
 ```sh
 python -m pip install nuitka
-python build.py              # dist/Cuvero.exe (в Linux — dist/Cuvero)
-python build.py --clean      # сначала удалить прежнюю сборку
+python build.py                    # dist/Cuvero.exe (в Linux — dist/Cuvero)
+python build.py --clean            # сначала удалить прежнюю сборку
+python build.py --test             # пробная сборка с пометкой «<версия>-тест»
+python build.py --manifest "Текст" # записать dist/latest.json и вывести файлы релиза
 ```
+
+Для проверки запуска без открытия окна есть ключ `python main.py --smoke`.
 
 C-компилятор Nuitka в Windows скачивает сама (zig) при первой сборке, в Linux
 берёт gcc. Собирать нужно на той системе, для которой нужна программа.
@@ -128,8 +138,9 @@ C-компилятор Nuitka в Windows скачивает сама (zig) пр�
   - `model` — чтение и побайтно точная запись `.lay6`;
   - `objects`, `shapes`, `texts`, `font` — объекты, фигуры, штриховой шрифт;
   - `gerber`, `gerber_read`, `gerber_import`, `drill`, `hpgl` — вывод и импорт;
-  - `macros`, `components`, `boards`, `nets`, `textio`, `arrays` — макросы,
-    компоненты, новые платы, связи, Text-IO, размножение;
+  - `macros`, `components`, `boards`, `nets`, `textio`, `arrays`, `update` — макросы,
+    компоненты, новые платы, связи, Text-IO, размножение, обновление через
+    GitHub Releases;
   - `foreign` — общая сборка плат других программ; `altium` и `cfb` — Altium
     (составные файлы OLE); `kicad` и `sexpr` — KiCad; `eagle` — Eagle;
     `diptrace` — DipTrace.

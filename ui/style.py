@@ -3,10 +3,10 @@
 from PySide6.QtGui import QColor
 
 import core
-from version import VERSION
+from version import LABEL
 
 APP_NAME = "Cuvero"
-APP_TITLE = f"{APP_NAME} {VERSION}"  # the name with the version, as in the title
+APP_TITLE = f"{APP_NAME} {LABEL}"  # the name with the version, as in the title
 BACKGROUND = QColor("#000000")
 LAYERS = {
     3: ("C2", "#00ba00"),
